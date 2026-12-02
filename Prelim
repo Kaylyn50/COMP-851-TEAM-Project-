@@ -217,6 +217,54 @@ plt.show()
 #The figure shows where cluster assignments coincide with localized current patterns; it does not verify single- or double-current-sheet structures.
 ##########################################################################################################################################################
 
+from matplotlib.colors import BoundaryNorm
+
+plane = (
+    #Selects the cells on the plane at grid index z = 27. The plane is still 128 × 128 in x and y.
+    df.filter(F.col("z") == 27)
+    #Keeps only the coordinates, parallel current, and cluster label.
+    .select("x", "y", "j_parallel", "cluster")
+    .toPandas()
+)
+# Check that the slice has 16,384 records and no repeated (x, y) positions.
+assert len(plane) == 128**2, f"Unexpected slice size: {len(plane)}"
+assert not plane.duplicated(["x", "y"]).any()
+#
+def to_grid(column):
+    grid = (
+        plane.pivot(index="y", columns="x", values=column)
+        .reindex(index=range(128), columns=range(128))
+    )
+
+    assert not grid.isna().any().any(), f"Missing positions in {column}"
+    return grid.to_numpy()
+
+current = to_grid("j_parallel")
+cluster = to_grid("cluster")
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 5), constrained_layout=True)
+
+limit = np.max(np.abs(current))
+im0 = ax[0].imshow(current, origin="lower", cmap="RdBu_r",
+                   vmin=-limit, vmax=limit)
+fig.colorbar(im0, ax=ax[0], label="Parallel current (HDF5 values)")
+ax[0].set_title("Parallel current")
+
+lo, hi = int(labels.min()), int(labels.max())
+cmap = plt.get_cmap("tab20", hi - lo + 1)
+norm = BoundaryNorm(np.arange(lo - 0.5, hi + 1.5), cmap.N)
+im1 = ax[1].imshow(cluster, origin="lower", cmap=cmap, norm=norm)
+fig.colorbar(im1, ax=ax[1], ticks=ids, label="Pretrained cluster ID")
+ax[1].set_title("Pretrained SOM assignments")
+
+for a in ax:
+    a.set(xlabel="x grid index", ylabel="y grid index")
+
+fig.suptitle("Simulation slice z = 27 — selected with Spark")
+plt.show()
+
+
+
 
 
 
