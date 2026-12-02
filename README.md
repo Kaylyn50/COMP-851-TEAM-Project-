@@ -1,2 +1,4 @@
 # COMP-851-TEAM-Project-
 Apache Spark extension for aweSOM: benchmark ensemble self-organizing map training and analyze candidate current sheets in relativistic plasma turbulence.
+his COMP 851 project adds Apache Spark to the aweSOM workflow for analyzing relativistic plasma turbulence. It preserves aweSOM’s preprocessing and SOM training operations while using Spark to schedule independent training runs. It also uses Spark DataFrames to summarize published pretrained cluster labels and visualize them alongside signed parallel current.
+The project compares Pandas and Spark for postprocessing, and compares sequential, multiprocessing, and local Spark execution for matched training jobs. Its scientific goal is to evaluate whether the recovered structures are consistent with published single- and double-current-sheet signatures. Backend agreement alone does not establish that those physical structures were reproduced.
