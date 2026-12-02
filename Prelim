@@ -1,0 +1,233 @@
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+import itertools
+import json
+import multiprocessing as mp
+import os
+from pathlib import Path
+import pickle
+import socket
+import time
+import uuid
+
+#install aweSOm
+import os
+if not os.path.isdir('/content/aweSOM'):
+    !git clone https://github.com/tvh0021/aweSOM.git /content/aweSOM
+%cd /content/aweSOM
+!pip install -e .
+
+for key in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMBA_NUM_THREADS'):
+    os.environ[key] = '1'
+
+def run_one(job):
+    import numpy as np
+    from aweSOM import Lattice
+    from aweSOM.run_som import initialize_lattice
+    i, ratio, alpha, steps, seed, data, names, out = job
+    start = time.perf_counter()
+    x = np.load(data, mmap_mode='r')
+    nx, ny = initialize_lattice(x, ratio)
+    som = Lattice(nx, ny, alpha, steps, sampling_type='uniform')
+    som.seed = seed
+    tick = time.perf_counter()
+    som.train_lattice(x, names)
+    train_s = time.perf_counter() - tick
+    som.assign_cluster_to_lattice(smoothing=None, merge_cost=0.2)
+    labels = som.predict(x)
+    # Isolate Spark retries/speculative attempts. Driver publishes only winners.
+    attempt = Path(out) / 'attempts' / uuid.uuid4().hex
+    attempt.mkdir(parents=True)
+    np.save(attempt / 'labels.npy', labels, allow_pickle=False)
+    with (attempt / 'model.pkl').open('wb') as f:
+        pickle.dump(som, f)
+    return dict(id=i, ratio=ratio, alpha=alpha, steps=steps, seed=seed,
+                host=socket.gethostname(), train_s=train_s,
+                task_s=time.perf_counter()-start, attempt=str(attempt))
+
+
+from google.colab import drive
+from pathlib import Path
+
+drive.mount("/content/drive")
+
+filename = "features_2j1b1e0r_5000_jasym.h5"
+
+# Check direct Colab uploads and search MyDrive.
+matches = list(Path("/content").glob(filename))
+matches += list(Path("/content/drive/MyDrive").rglob(filename))
+
+for i, path in enumerate(matches):
+    print(f"[{i}] {path} — {path.stat().st_size:,} bytes")
+
+if not matches:
+    print("No exact match. Check whether the file is still inside an archive.")
+elif len(matches) == 1:
+    feature_path = matches[0]
+    print("Using:", feature_path)
+else:
+    print("Multiple copies found. Select the complete copy in the next cell.")
+
+
+
+import h5py
+
+print("Opening:", feature_path)
+with h5py.File(feature_path, "r") as f:
+    print("Feature shape:", f["features"].shape)
+    assert f["features"].shape == (128**3, 4)
+    _ = f["features"][-1]
+
+print("The file opens and the last feature row is readable.")
+
+
+
+import pickle
+import h5py
+import numpy as np
+from pathlib import Path
+from aweSOM.run_som import manual_scaling
+
+N = 128**3
+
+# Define the missing model_path matching the Drive directory structure
+model_path = Path("/content/drive/MyDrive/COMP 851/som_object.fiducial-5000-64-37-0.1-2097152-1u.pkl")
+if not model_path.exists():
+    # Fallback to local copy if Drive directory structure differs
+    model_path = Path("/content/aweSOM/examples/plasma-turbulence/som_object.fiducial-5000-64-37-0.1-2097152-1u.pkl")
+
+with h5py.File(feature_path, "r") as f:
+    print("HDF5 keys:", list(f.keys()))
+    X = f["features"][()]
+    feature_names = [n.decode() if isinstance(n, bytes) else str(n)
+                     for n in f["names"][()]]
+
+print("Feature shape:", X.shape)
+print("Feature order:", feature_names)
+
+assert X.shape == (N, 4), f"Unexpected feature shape: {X.shape}"
+assert np.isfinite(X).all(), "Input features contain NaN or infinity."
+
+
+with model_path.open("rb") as f:
+    som = pickle.load(f)
+
+# Check that the pretrained model's stored data agree with the HDF5 row order.
+np.testing.assert_allclose(
+    som.data_array, manual_scaling(X), rtol=1e-5, atol=1e-6,
+    err_msg="The pretrained model data and scaled HDF5 rows do not match."
+)
+
+# settings in the upstream plasma example.
+som.assign_cluster_to_lattice(smoothing=None, merge_cost=0.25)
+labels = np.asarray(som.predict(som.data_array)).reshape(-1)
+
+assert labels.size == N, f"Expected {N} labels, got {labels.size}"
+
+ids, counts = np.unique(labels, return_counts=True)
+print("Pretrained cluster counts:", dict(zip(ids.tolist(), counts.tolist())))
+
+
+
+import os
+import pandas as pd
+from pyspark.sql import SparkSession
+
+os.environ["SPARK_LOCAL_IP"] = "127.0.0.1"
+
+spark = (
+    SparkSession.builder
+    .master("local[2]")
+    .appName("COMP851-pretrained-postprocessing")
+    .config("spark.sql.shuffle.partitions", "8")
+    .getOrCreate()
+)
+
+# Confirm the printed HDF5 names correspond to this order.
+features = ["j_parallel", "j_asym", "b_perp", "e_parallel"]
+table = pd.DataFrame(X, columns=features)
+
+row = np.arange(N, dtype=np.int32)
+table["x"] = row % 128
+table["y"] = (row // 128) % 128
+table["z"] = row // (128 * 128)
+table["cluster"] = labels.astype(np.int32)
+
+# Stage the data locally 
+parquet_path = "/content/comp851_pretrained.parquet"
+table.to_parquet(parquet_path, index=False)
+df = spark.read.parquet(parquet_path)
+
+df.printSchema()
+df.show(3)
+assert df.count() == N
+
+######################################################################################################################################################################################
+## A PySpark DataFrame to group simulation cells by their pretrained aweSOM cluster labels. 
+#Spark computes the cell count, feature means, and population standard deviations for each cluster, along with the feature means and standard deviations for the full simulation grid.
+#Only the aggregated results are brought into Pandas. The heatmap shows how far each cluster’s mean is above or below the overall mean, measured in global standard deviations.
+#This step analyzes existing labels; it does not train the SOM or identify physical current-sheet types.
+########################################################################################################################################################################################
+
+from pyspark.sql import functions as F
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+cluster_summary = (
+    df.groupBy("cluster")
+    .agg(
+        F.count("*").alias("n"),
+        *[F.avg(c).alias(f"{c}_mean") for c in features],
+        *[F.stddev_pop(c).alias(f"{c}_sd") for c in features],
+    )
+    .orderBy("cluster")
+    .toPandas()
+    .set_index("cluster")
+)
+
+global_stats = df.agg(
+    *[F.avg(c).alias(f"{c}_mean") for c in features],
+    *[F.stddev_pop(c).alias(f"{c}_sd") for c in features],
+).first()
+
+profiles = pd.DataFrame({
+    c: (cluster_summary[f"{c}_mean"] - global_stats[f"{c}_mean"])
+       / global_stats[f"{c}_sd"]
+    for c in features
+})
+profiles.index = [
+    f"{cluster} (n={n:,})" for cluster, n in cluster_summary["n"].items()
+]
+
+display(cluster_summary[["n"]])
+
+plt.figure(figsize=(9, 4.5))
+sns.heatmap(
+    profiles, cmap="RdBu_r", center=0,
+    cbar_kws={"label": "Cluster mean relative to global mean (global SD units)"}
+)
+plt.title("Pretrained cluster feature profiles — Spark aggregation")
+plt.ylabel("Pretrained SOM cluster")
+plt.tight_layout()
+plt.show()
+
+########################################################################################################################################################
+#Spark spatial slice of pretrained SOM assignments. We use Spark to select the z = 27 plane, matching the upstream aweSOM example. 
+#We reconstruct the 128 × 128 grid from explicit coordinates and compare signed parallel current with pretrained cluster labels at the same locations. 
+#The figure shows where cluster assignments coincide with localized current patterns; it does not verify single- or double-current-sheet structures.
+##########################################################################################################################################################
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
