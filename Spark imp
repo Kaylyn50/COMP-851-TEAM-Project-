@@ -157,37 +157,311 @@ print("Ready:", feature_path)
 #####
 
 
+from pathlib import Path
+import json
 import os
 import subprocess
 import sys
 import tempfile
 
-# Stop the previous notebook Spark session, if it is still running.
+import h5py
+import numpy as np
+import pandas as pd
+
+runner = Path("/content/spark_ensemble.py")
+assert runner.is_file(), f"Upload the runner to {runner}"
+
+if "feature_path" not in globals():
+    raise RuntimeError("Run your data-path cell first to define feature_path.")
+
+feature_path = Path(feature_path)
+assert feature_path.is_file(), f"HDF5 file not found: {feature_path}"
+
+N = 128**3
+with h5py.File(feature_path, "r") as f:
+    assert f["features"].shape == (N, 4), f["features"].shape
+    _ = f["features"][-1]
+
+# Stop the earlier Spark postprocessing session if it is still running.
 if "spark" in globals():
     spark.stop()
 
-root = Path(tempfile.mkdtemp(prefix="awesom-training-", dir="/content"))
 env = dict(os.environ, SPARK_LOCAL_IP="127.0.0.1")
+full_root = Path(tempfile.mkdtemp(prefix="awesom-full-", dir="/content"))
+baseline = full_root / "baseline-seq"
+
+subprocess.run(
+    [
+        sys.executable, "-u", str(runner), str(feature_path), str(baseline),
+        "--backend", "seq",
+        "--workers", "1",
+        "--ratio", "1",
+        "--alpha", "0.1",
+        "--steps", str(N),
+        "--seeds", "42",
+    ],
+    env=env,
+    check=True,
+)
+
+labels = np.load(baseline / "labels" / "run-0000.npy", allow_pickle=False)
+assert labels.size == N, f"Expected {N:,} labels, got {labels.size:,}"
+
+report = json.loads((baseline / "manifest.json").read_text())
+print(f"Full-volume labels: {labels.size:,}")
+print(f"Training time: {report['runs'][0]['train_s']:.1f} s")
+print(f"Pipeline wall time: {report['pipeline_s']:.1f} s")
+print("Output directory:", baseline)
+
+##############
+#trains two new SOMs, using seeds 42 and 43, on all 2,097,152 simulation cells with each of three backends: #sequential Python, multiprocessing, and local Spark. It holds the input data and SOM settings fixed so that #the comparison focuses on how the jobs are scheduled. It records runtime separately from correctness and #checks whether the multiprocessing and Spark label arrays exactly match the sequential labels for the same #seed.
+##############
+
+EPEATS = 1
+SEEDS = (42, 43)
+BACKENDS = ("seq", "mp", "spark")
+
+# A new directory for each execution so reruns cannot overwrite old results.
+benchmark_root = Path(tempfile.mkdtemp(
+    prefix="awesom-full-benchmark-", dir="/content"
+))
 
 common = [
     "--workers", "2",
     "--ratio", "1",
     "--alpha", "0.1",
-    "--steps", "1024",
-    "--seeds", "42", "43",
-    "--rows", "1024",
+    "--steps", str(N),
+    "--seeds", *[str(seed) for seed in SEEDS],
+    # No --rows flag: every model uses all 2,097,152 rows.
 ]
 
-for backend in ("seq", "mp", "spark"):
-    print(f"\nStarting {backend}...", flush=True)
-    subprocess.run(
-        [sys.executable, str(runner), str(feature_path), str(root / backend),
-         "--backend", backend, *common],
-        env=env,
-        check=True,
+timing_rows = []
+parity_rows = []
+
+for trial in range(1, REPEATS + 1):
+    trial_dir = benchmark_root / f"trial-{trial:02d}"
+
+    # Rotate backend order across trials.
+    offset = (trial - 1) % len(BACKENDS)
+    order = BACKENDS[offset:] + BACKENDS[:offset]
+
+    for backend in order:
+        out = trial_dir / backend
+        print(f"\nTrial {trial}/{REPEATS} — {backend}", flush=True)
+
+        subprocess.run(
+            [
+                sys.executable, "-u", str(runner),
+                str(feature_path), str(out),
+                "--backend", backend, *common,
+            ],
+            env=env,
+            check=True,
+        )
+
+        report = json.loads((out / "manifest.json").read_text())
+        assert [job["seed"] for job in report["runs"]] == list(SEEDS)
+
+        timing_rows.append({
+            "trial": trial,
+            "backend": backend,
+            "models": len(report["runs"]),
+            "pipeline_s": report["pipeline_s"],
+            "median_model_train_s": np.median([
+                job["train_s"] for job in report["runs"]
+            ]),
+        })
+        pd.DataFrame(timing_rows).to_csv(
+            benchmark_root / "training_trials.csv", index=False
+        )
+
+    for run_id, seed in enumerate(SEEDS):
+        name = f"run-{run_id:04d}.npy"
+        reference = np.load(
+            trial_dir / "seq" / "labels" / name, allow_pickle=False
+        )
+        assert reference.size == N
+
+        for backend in ("mp", "spark"):
+            candidate = np.load(
+                trial_dir / backend / "labels" / name, allow_pickle=False
+            )
+            assert candidate.size == N
+            parity_rows.append({
+                "trial": trial,
+                "backend": backend,
+                "seed": seed,
+                "labels": candidate.size,
+                "exact_match_to_sequential": np.array_equal(
+                    reference, candidate
+                ),
+            })
+
+    pd.DataFrame(parity_rows).to_csv(
+        benchmark_root / "training_parity.csv", index=False
     )
 
-print("All three backends finished:", root)
+timings = pd.DataFrame(timing_rows)
+parity = pd.DataFrame(parity_rows)
+display(parity)
+print("Benchmark results:", benchmark_root)
 
+############################
+#############################
+
+import matplotlib.pyplot as plt
+
+summary = (
+    timings.groupby("backend")["pipeline_s"]
+    .agg(median_s="median", min_s="min", max_s="max", trials="size")
+    .loc[list(BACKENDS)]
+)
+summary["speedup_vs_seq"] = (
+    summary.loc["seq", "median_s"] / summary["median_s"]
+)
+display(summary.round(3))
+
+ax = summary["median_s"].plot.bar(
+    color=["#3977A8", "#559B78", "#E0873C"], rot=0
+)
+ax.set_xticklabels(["Sequential", "Multiprocessing", "Local Spark"])
+
+metric = "Observed" if REPEATS == 1 else "Median"
+ax.set(
+    ylabel=f"{metric} pipeline wall time (s)",
+    title=f"Full-volume aweSOM training · 2 models per trial · Local Colab",
+)
+ax.bar_label(ax.containers[0], fmt="%.1f s", padding=3)
+ax.margins(y=0.15)
+plt.tight_layout()
+plt.savefig(benchmark_root / "full_training_runtime.png", dpi=180)
+plt.show()
+
+summary.to_csv(benchmark_root / "training_summary.csv")
+
+#############################
+Pipeline time measures elapsed time for data preparation, scheduler execution, and publishing the run outputs.
+############################
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from datetime import datetime, timezone
+
+if "spark" in globals():
+    spark.stop()
+
+runner = Path("/content/spark_ensemble.py")
+assert runner.is_file(), "Upload the runner to /content first."
+assert feature_path.is_file(), "Set feature_path to the complete HDF5 file."
+
+FULL = False  # Set True only after the short test passes.
+REPEATS = 1   # Start with one. Use five if your runtime budget allows.
+stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+root = Path("/content/training_results") / stamp
+env = dict(os.environ, SPARK_LOCAL_IP="127.0.0.1")
+
+common = [
+    "--workers", "2", "--ratio", "1", "--alpha", "0.1",
+    "--steps", "2097152" if FULL else "1024",
+    "--seeds", "42", "43",
+]
+if not FULL:
+    common += ["--rows", "1024"]
+
+backends = ["seq", "mp", "spark"]
+training_rows = []
+parity_rows = []
+
+for repeat in range(REPEATS):
+    order = backends[repeat % 3:] + backends[:repeat % 3]
+    trial = root / f"trial-{repeat + 1:02d}"
+
+    for backend in order:
+        out = trial / backend
+        subprocess.run(
+            [sys.executable, str(runner), str(feature_path), str(out),
+             "--backend", backend, *common],
+            env=env, check=True,
+        )
+        report = json.loads((out / "manifest.json").read_text())
+        training_rows.append({
+            "trial": repeat + 1,
+            "backend": backend,
+            "full_volume": FULL,
+            "pipeline_s": report["pipeline_s"],
+            "median_task_train_s": np.median(
+                [run["train_s"] for run in report["runs"]]
+            ),
+        })
+
+    for run_id, seed in enumerate([42, 43]):
+        filename = f"run-{run_id:04d}.npy"
+        ref = np.load(trial / "seq" / "labels" / filename)
+        assert ref.size == (128**3 if FULL else 1024)
+        for backend in ["mp", "spark"]:
+            labels_test = np.load(trial / backend / "labels" / filename)
+            parity_rows.append({
+                "trial": repeat + 1,
+                "backend": backend,
+                "seed": seed,
+                "exact_label_match": np.array_equal(ref, labels_test),
+            })
+
+training = pd.DataFrame(training_rows)
+parity = pd.DataFrame(parity_rows)
+display(parity)
+
+training.to_csv(root / "training_trials.csv", index=False)
+parity.to_csv(root / "training_parity.csv", index=False)
+print("Run output directory:", root)
+
+#########################
+#########################
+
+from pathlib import Path
+import subprocess
+import sys
+import numpy as np
+
+N = 128**3
+
+if "benchmark_root" not in globals():
+    raise RuntimeError(
+        "No full-volume benchmark directory is set. "
+        "Run Cell B first, or set benchmark_root to your saved benchmark folder."
+    )
+
+label_dir = Path(benchmark_root) / "trial-01" / "spark" / "labels"
+label_files = sorted(label_dir.glob("run-*.npy"))
+
+if len(label_files) < 2:
+    raise RuntimeError(
+        f"Found {len(label_files)} Spark label files in {label_dir}. "
+        "SCE needs the outputs from at least two completed full-volume Spark runs."
+    )
+
+for path in label_files:
+    labels = np.load(path, mmap_mode="r", allow_pickle=False)
+    if labels.shape != (N,):
+        raise ValueError(
+            f"{path.name} has shape {labels.shape}; expected ({N:,},). "
+            "Make sure these are the full-volume outputs, not the smoke test."
+        )
+    print(f"{path.name}: {labels.size:,} labels")
+
+subprocess.run(
+    [
+        sys.executable, "-m", "aweSOM.sce",
+        "--folder", str(label_dir.resolve()),
+        "--subfolder", "SCE",
+        "--dims", str(N),
+    ],
+    check=True,
+)
+
+########################
+#########################
 
 
