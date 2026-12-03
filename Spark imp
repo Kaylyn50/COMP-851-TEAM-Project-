@@ -1,3 +1,8 @@
+#####
+Matched Pandas and Spark postprocessing. This cell defines two functions that perform the same analysis on the same plasma simulation data and pretrained cluster labels. Each function returns three outputs: per-cluster cell counts and feature statistics, feature statistics for the full simulation grid, and the spatial slice at z = 27. Both functions use population standard deviation and sort the slice by y and then x, so their outputs can be compared directly. The Spark version performs the grouping and filtering in Spark and brings only the summaries and selected slice back to the notebook.
+#######
+
+
 import numpy as np
 import pandas as pd
 from pyspark.sql import functions as F
@@ -49,8 +54,102 @@ def summarize_spark():
     )
     return summary, overall, plane
 
+#######
+Numerical Validation table
+########
+
+p_summary, p_global, p_plane = summarize_pandas()
+s_summary, s_global, s_plane = summarize_spark()
+
+assert p_summary.index.equals(s_summary.index)
+np.testing.assert_array_equal(p_summary["n"], s_summary["n"])
+assert p_summary["n"].sum() == 128**3
+
+stat_cols = [c for c in p_summary.columns if c != "n"]
+
+np.testing.assert_allclose(
+    s_summary[stat_cols], p_summary[stat_cols], rtol=1e-5, atol=1e-6
+)
+np.testing.assert_allclose(
+    s_global[p_global.index], p_global, rtol=1e-5, atol=1e-6
+)
+
+assert len(s_plane) == 128**2
+assert not s_plane.duplicated(["x", "y"]).any()
+np.testing.assert_array_equal(
+    p_plane[["x", "y", "cluster"]], s_plane[["x", "y", "cluster"]]
+)
+np.testing.assert_array_equal(p_plane["j_parallel"], s_plane["j_parallel"])
+
+validation = pd.DataFrame([
+    {"check": "Cluster counts", "result": "Exact match"},
+    {"check": "Cluster means and SDs", "result": "Within tolerance"},
+    {"check": "Global means and SDs", "result": "Within tolerance"},
+    {"check": "z = 27 coordinates, labels, and current", "result": "Exact match"},
+])
+display(validation)
+
+print("Largest absolute cluster-stat difference:",
+      (s_summary[stat_cols] - p_summary[stat_cols]).abs().to_numpy().max())
+
+validation.to_csv("/content/postprocessing_validation.csv", index=False)
+
+#######
+Five trials after one warmp up , counts per cluster and global statistics and the spatial slice
+#######
+
+
+from time import perf_counter
+
+engines = {"Pandas": summarize_pandas, "Spark": summarize_spark}
+rows = []
+
+for trial in range(1, 6):
+    # Alternate which engine goes first.
+    order = ("Pandas", "Spark") if trial % 2 else ("Spark", "Pandas")
+
+    for engine in order:
+        start = perf_counter()
+        engines[engine]()
+        rows.append({
+            "trial": trial,
+            "engine": engine,
+            "seconds": perf_counter() - start,
+        })
+
+post_times = pd.DataFrame(rows)
+post_summary = (
+    post_times.groupby("engine")["seconds"]
+    .agg(median="median", minimum="min", maximum="max")
+    .loc[["Pandas", "Spark"]]
+)
+
+display(post_summary.round(3))
+
+speedup = post_summary.loc["Pandas", "median"] / post_summary.loc["Spark", "median"]
+print(f"Spark speedup relative to Pandas: {speedup:.2f}×")
 
 
 
 
+rom pathlib import Path
+import h5py
+import aweSOM
+import pyspark
 
+runner = Path("/content/spark_ensemble.py")
+assert runner.is_file(), "Upload the runner to /content in the Colab Files sidebar."
+
+if "feature_path" not in globals():
+    raise RuntimeError("Rerun your working data-path cell to set feature_path.")
+
+feature_path = Path(feature_path)
+assert feature_path.is_file(), f"File not found: {feature_path}"
+
+with h5py.File(feature_path, "r") as f:
+    assert f["features"].shape == (128**3, 4)
+    _ = f["features"][-1]  # Check that the last row is readable.
+
+print("Ready:", feature_path)
+
+######
