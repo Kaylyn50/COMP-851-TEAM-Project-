@@ -1,5 +1,5 @@
 #####
-Matched Pandas and Spark postprocessing. This cell defines two functions that perform the same analysis on the same plasma simulation data and pretrained cluster labels. Each function returns three outputs: per-cluster cell counts and feature statistics, feature statistics for the full simulation grid, and the spatial slice at z = 27. Both functions use population standard deviation and sort the slice by y and then x, so their outputs can be compared directly. The Spark version performs the grouping and filtering in Spark and brings only the summaries and selected slice back to the notebook.
+#Matched Pandas and Spark postprocessing. This cell defines two functions that perform the same analysis on #the same plasma simulation data and pretrained cluster labels. Each function returns three outputs: per-#cluster cell counts and feature statistics, feature statistics for the full simulation grid, and the #spatial #slice at z = 27. Both functions use population standard deviation and sort the slice by y and then #x, so #their outputs can be compared directly. The Spark version performs the grouping and filtering in #Spark and brings only the summaries and selected slice back to the notebook.
 #######
 
 
@@ -55,7 +55,7 @@ def summarize_spark():
     return summary, overall, plane
 
 #######
-Numerical Validation table
+#Numerical Validation table
 ########
 
 p_summary, p_global, p_plane = summarize_pandas()
@@ -153,3 +153,41 @@ with h5py.File(feature_path, "r") as f:
 print("Ready:", feature_path)
 
 ######
+#Full-volume sequential aweSOM baseline. Trains one new self-organizing map (SOM) on all 2,097,152 cells of #the plasma simulation using the sequential backend and random seed 42. It checks that the input HDF5 file #has the expected shape, runs the training script in a fresh output directory, and verifies that the model #produced one cluster label per simulation cell. It then reports the time spent training the SOM separately #from the total runner pipeline time.
+#####
+
+
+import os
+import subprocess
+import sys
+import tempfile
+
+# Stop the previous notebook Spark session, if it is still running.
+if "spark" in globals():
+    spark.stop()
+
+root = Path(tempfile.mkdtemp(prefix="awesom-training-", dir="/content"))
+env = dict(os.environ, SPARK_LOCAL_IP="127.0.0.1")
+
+common = [
+    "--workers", "2",
+    "--ratio", "1",
+    "--alpha", "0.1",
+    "--steps", "1024",
+    "--seeds", "42", "43",
+    "--rows", "1024",
+]
+
+for backend in ("seq", "mp", "spark"):
+    print(f"\nStarting {backend}...", flush=True)
+    subprocess.run(
+        [sys.executable, str(runner), str(feature_path), str(root / backend),
+         "--backend", backend, *common],
+        env=env,
+        check=True,
+    )
+
+print("All three backends finished:", root)
+
+
+
